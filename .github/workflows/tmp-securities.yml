@@ -1,0 +1,129 @@
+name: tmp-securities
+on:
+  push:
+    branches: ['tmp/**']
+permissions:
+  contents: read
+env:
+  NODE_OPTIONS: --max-old-space-size=4096
+jobs:
+  main-and-feature:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { fetch-depth: 20 }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with: { node-version: 22, cache: npm }
+      - run: |
+          cp -r .tmpci "$RUNNER_TEMP/t"
+          echo "FEATURE=$(git rev-parse HEAD^)" >> "$GITHUB_ENV"
+          echo "BASE=$(git rev-parse HEAD~2)" >> "$GITHUB_ENV"
+          git checkout -q HEAD~2 && git log -1 --oneline
+      - run: npm ci
+      - name: MAIN pivot and consolidate tests (lead B)
+        if: always()
+        run: |
+          npm exec -w @genoffice/xlsx-gateway -- vitest run tests/pivot-refresh-empty-cells.test.ts --reporter=verbose
+          npm exec -w @genoffice/sheets -- vitest run tests/consolidate-eval.test.ts --reporter=verbose
+      - name: MAIN probe and new tests, expected to fail
+        if: always()
+        run: |
+          cp "$RUNNER_TEMP/t/probe.test.ts" apps/sheets/tests/tmp-probe.test.ts
+          npm exec -w @genoffice/sheets -- vitest run tests/tmp-probe.test.ts --reporter=verbose
+          git checkout -q "$FEATURE" -- apps/sheets/tests/yearfrac-function.test.ts
+          npm exec -w @genoffice/sheets -- vitest run tests/yearfrac-function.test.ts --reporter=verbose || echo "MAIN: exit $?"
+      - name: FEATURE probe and new tests
+        if: always()
+        run: |
+          rm -f apps/sheets/tests/tmp-probe.test.ts
+          git checkout -qf "$FEATURE" && git log -1 --oneline && git status --short
+          npm exec -w @genoffice/sheets -- vitest run tests/yearfrac-function.test.ts --reporter=verbose
+          cp "$RUNNER_TEMP/t/probe.test.ts" apps/sheets/tests/tmp-probe.test.ts
+          npm exec -w @genoffice/sheets -- vitest run tests/tmp-probe.test.ts --reporter=verbose
+          rm -f apps/sheets/tests/tmp-probe.test.ts
+      - name: FAULTS one at a time
+        if: always()
+        run: cd apps/sheets && node "$RUNNER_TEMP/t/faults.mjs"
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        if: always()
+        with: { toolchain: stable }
+      - name: SIDECAR values
+        if: always()
+        run: |
+          mkdir -p apps/sheets/native/xlsx-engine/examples
+          cp "$RUNNER_TEMP/t/securities.rs" apps/sheets/native/xlsx-engine/examples/securities.rs
+          cd apps/sheets/native/xlsx-engine && cargo run --example securities
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { fetch-depth: 20 }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with: { node-version: 22, cache: npm }
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with: { toolchain: stable }
+      - run: |
+          echo "FORMAT_BASE_REF=$(git rev-parse HEAD~2)" >> "$GITHUB_ENV"
+          git checkout -q HEAD^ && git log -1 --format='%H %T %s'
+      - run: npm ci
+      - name: FORMAT
+        run: npm run format:check
+      - name: RULES
+        if: always()
+        run: npm run check:theme-colors && npm run check:english-comments && node tools/check-public-hygiene.mjs
+      - name: LINT
+        if: always()
+        run: npm run lint
+      - name: TYPECHECK
+        if: always()
+        run: npm run typecheck
+      - name: PREPARE
+        if: always()
+        run: |
+          npm run fixtures
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libxml2-utils
+          npm run native:build -w @genoffice/sheets
+          npm run fixtures -w @genoffice/sheets
+      - name: TEST whole suite
+        if: always()
+        run: npm test
+      - name: COMPAT
+        if: always()
+        run: npm run compat -w @genoffice/sheets
+  pictures:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { fetch-depth: 20 }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with: { node-version: 22, cache: npm }
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with: { toolchain: stable }
+      - run: |
+          cp -r .tmpci "$RUNNER_TEMP/t"; mkdir -p "$RUNNER_TEMP/pics"
+          echo "PIC_DIR=$RUNNER_TEMP/pics" >> "$GITHUB_ENV"
+          echo "FEATURE=$(git rev-parse HEAD^)" >> "$GITHUB_ENV"
+          git checkout -q HEAD~2
+      - run: npm ci
+      - name: Allow user namespaces
+        run: |
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: BEFORE
+        run: |
+          npm run build:all
+          cp "$RUNNER_TEMP/t/securities-picture.spec.ts" e2e/
+          PIC=before xvfb-run -a npx playwright test --config e2e/playwright.config.ts securities-picture
+      - name: AFTER
+        if: always()
+        run: |
+          git checkout -q "$FEATURE" -- apps/sheets/src/renderer/yearfrac-function.ts
+          npm run build -w @genoffice/sheets && npm run build -w @genoffice/shell
+          PIC=after xvfb-run -a npx playwright test --config e2e/playwright.config.ts securities-picture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pics, path: '${{ runner.temp }}/pics' }
