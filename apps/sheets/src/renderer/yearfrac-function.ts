@@ -10,13 +10,18 @@
  * The builtin keeps the argument checks, the day count and all other cases:
  * dates in the same calendar year already have one year length, and longer
  * spans are averaged there too.
+ *
+ * Six functions for securities take the days over the same year length, so one
+ * year at 5% was 5.007% in INTRATE. They get the same correction.
  */
 import {
   FUNCTION_NAMES_DATE,
+  FUNCTION_NAMES_FINANCIAL,
   IFunctionService,
   NumberValueObject,
   excelDateSerial,
   functionDate,
+  functionFinancial,
   type ArrayValueObject,
   type BaseFunction,
   type BaseValueObject,
@@ -57,10 +62,35 @@ function scalar(value: BaseValueObject): BaseValueObject {
   return value.isArray() ? (value as ArrayValueObject).getFirstCell() : value
 }
 
+const isActualActual = (basis: BaseValueObject): boolean =>
+  Math.floor(Number(scalar(basis).getValue())) === 1
+
+function findBuiltin(
+  functions: readonly (readonly unknown[])[],
+  name: string,
+): FunctionCtor | undefined {
+  const entry = functions.find(([, builtinName]) => builtinName === name)
+  return entry?.[0] as FunctionCtor | undefined
+}
+
+/// Whole serials of two date arguments, the earlier one first. Basis 3 is
+/// days / 365, so counting from serial 0 reads a date the way the builtin does,
+/// date text included.
+function dateSerials(
+  yearfrac: (...args: BaseValueObject[]) => BaseValueObject,
+  dates: readonly BaseValueObject[],
+): [from: number, to: number] {
+  const zero = NumberValueObject.create(0)
+  const actual365 = NumberValueObject.create(3)
+  const serials = dates.map((date) =>
+    // The nudge undoes the rounding of / 365 * 365 before the time is cut off.
+    Math.floor(Number(yearfrac(zero, date, actual365).getValue()) * 365 + 1e-6),
+  )
+  return [Math.min(...serials), Math.max(...serials)]
+}
+
 export function createYearfracExecutor(): BaseFunction | null {
-  const YearfracBuiltin = functionDate.find(
-    ([, name]) => name === FUNCTION_NAMES_DATE.YEARFRAC,
-  )?.[0] as FunctionCtor | undefined
+  const YearfracBuiltin = findBuiltin(functionDate, FUNCTION_NAMES_DATE.YEARFRAC)
   if (!YearfracBuiltin) return null
 
   class YearfracWithinYear extends YearfracBuiltin {
@@ -72,19 +102,9 @@ export function createYearfracExecutor(): BaseFunction | null {
       const builtin = (...args: BaseValueObject[]): BaseValueObject =>
         super.calculate(...args) as BaseValueObject
       const result = basis ? builtin(startDate, endDate, basis) : builtin(startDate, endDate)
-      if (!basis || result.isError()) return result
-      if (Math.floor(Number(scalar(basis).getValue())) !== 1) return result
+      if (!basis || result.isError() || !isActualActual(basis)) return result
 
-      // Basis 3 is days / 365, so counting from serial 0 reads a date the way
-      // the builtin does, date text included.
-      const zero = NumberValueObject.create(0)
-      const actual365 = NumberValueObject.create(3)
-      const serials = [startDate, endDate].map((date) =>
-        // The nudge undoes the rounding of / 365 * 365 before the time is cut off.
-        Math.floor(Number(builtin(zero, date, actual365).getValue()) * 365 + 1e-6),
-      )
-      const from = Math.min(...serials)
-      const to = Math.max(...serials)
+      const [from, to] = dateSerials(builtin, [startDate, endDate])
       const yearDays = singleYearLength(from, to)
       return yearDays === null ? result : NumberValueObject.create((to - from) / yearDays)
     }
@@ -93,24 +113,75 @@ export function createYearfracExecutor(): BaseFunction | null {
   return new YearfracWithinYear(FUNCTION_NAMES_DATE.YEARFRAC)
 }
 
+/// The functions whose formula has the days over the days in the year, each with
+/// the position of its yearly rate, or null where the rate is the result. All of
+/// them take the two dates first and the basis fifth.
+const SECURITY_FUNCTIONS: readonly (readonly [name: string, rateAt: number | null])[] = [
+  [FUNCTION_NAMES_FINANCIAL.ACCRINTM, 2],
+  [FUNCTION_NAMES_FINANCIAL.DISC, null],
+  [FUNCTION_NAMES_FINANCIAL.INTRATE, null],
+  [FUNCTION_NAMES_FINANCIAL.PRICEDISC, 2],
+  [FUNCTION_NAMES_FINANCIAL.RECEIVED, 3],
+  [FUNCTION_NAMES_FINANCIAL.YIELDDISC, null],
+]
+
+export function createSecurityExecutors(): BaseFunction[] {
+  const YearfracBuiltin = findBuiltin(functionDate, FUNCTION_NAMES_DATE.YEARFRAC)
+  if (!YearfracBuiltin) return []
+  const counter = new YearfracBuiltin(FUNCTION_NAMES_DATE.YEARFRAC)
+  const yearfrac = (...args: BaseValueObject[]): BaseValueObject =>
+    counter.calculate(...args) as BaseValueObject
+
+  return SECURITY_FUNCTIONS.flatMap(([name, rateAt]) => {
+    const Builtin = findBuiltin(functionFinancial, name)
+    if (!Builtin) return []
+
+    class SecurityWithinYear extends Builtin {
+      override calculate(...args: BaseValueObject[]): BaseValueObject {
+        const result = super.calculate(...args) as BaseValueObject
+        const basis = args[4]
+        if (!basis || result.isError() || !isActualActual(basis)) return result
+        const yearDays = singleYearLength(...dateSerials(yearfrac, args.slice(0, 2)))
+        if (yearDays === null) return result
+
+        // Basis 3 has the same days over 365. The rate makes up for a year of 366.
+        const scale = 365 / yearDays
+        const inputs = args.slice(0, 4)
+        if (rateAt !== null) {
+          const rate = Number(scalar(inputs[rateAt]!).getValue())
+          inputs[rateAt] = NumberValueObject.create(rate * scale)
+        }
+        const value = super.calculate(...inputs, NumberValueObject.create(3)) as BaseValueObject
+        if (rateAt !== null || value.isError()) return value
+        return NumberValueObject.create(Number(value.getValue()) / scale)
+      }
+    }
+
+    return [new SecurityWithinYear(name)]
+  })
+}
+
 export function installYearfracFix(runtime: UniverRuntime): { dispose(): void } {
   const functionService = runtime.univer.__getInjector().get(IFunctionService)
-  const name = FUNCTION_NAMES_DATE.YEARFRAC
-  const original = functionService.getExecutor(name) ?? undefined
-  const executor = createYearfracExecutor()
-  if (!executor) return { dispose() {} }
-  functionService.registerExecutors(executor)
+  const yearfrac = createYearfracExecutor()
+  if (!yearfrac) return { dispose() {} }
+  const executors = [yearfrac, ...createSecurityExecutors()]
+  const originals = executors.map((executor) => functionService.getExecutor(executor.name))
+  functionService.registerExecutors(...executors)
   // The builtins land in the registry a tick after the plugin registers, so a
   // registration made now can be overwritten by them.
   const timer = setTimeout(() => {
-    if (functionService.getExecutor(name) !== executor) {
-      functionService.registerExecutors(executor)
-    }
+    const stale = executors.filter(
+      (executor) => functionService.getExecutor(executor.name) !== executor,
+    )
+    if (stale.length > 0) functionService.registerExecutors(...stale)
   }, 0)
   return {
     dispose() {
       clearTimeout(timer)
-      if (original) functionService.registerExecutors(original)
+      for (const original of originals) {
+        if (original) functionService.registerExecutors(original)
+      }
     },
   }
 }
